@@ -89,7 +89,11 @@ def tail_lines(path, max_bytes=TAIL_BYTES):
 
 def parse_ts_cowrie(e):
     try:
-        dt = datetime.datetime.strptime(e["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ")
+        value = e["timestamp"]
+        if not isinstance(value, str):
+            return None
+        fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in value else "%Y-%m-%dT%H:%M:%SZ"
+        dt = datetime.datetime.strptime(value, fmt)
         return dt.replace(tzinfo=datetime.timezone.utc).astimezone(JST)
     except (KeyError, ValueError):
         return None
@@ -97,7 +101,11 @@ def parse_ts_cowrie(e):
 
 def parse_ts_canary(e):
     try:
-        dt = datetime.datetime.strptime(e["utc_time"], "%Y-%m-%d %H:%M:%S.%f")
+        value = e["utc_time"]
+        if not isinstance(value, str):
+            return None
+        fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in value else "%Y-%m-%d %H:%M:%S"
+        dt = datetime.datetime.strptime(value, fmt)
         return dt.replace(tzinfo=datetime.timezone.utc).astimezone(JST)
     except (KeyError, ValueError):
         return None
@@ -126,6 +134,8 @@ def main():
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(e, dict):
             continue
         ts = parse_ts_cowrie(e)
         if ts is None:
@@ -191,6 +201,8 @@ def main():
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(e, dict):
             continue
         if e.get("logtype") == 1001:
             continue
