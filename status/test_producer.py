@@ -37,6 +37,18 @@ class StatusReaderTests(unittest.TestCase):
         self.assertEqual(report["cowrie"]["sessions_1h"], 0)
         self.assertEqual(report["canary"]["events_1h"], 0)
 
+    def test_japan_midnight_excludes_the_previous_second_from_today(self):
+        report = self.build(
+            [{"timestamp": stamp, "eventid": "cowrie.session.connect"}
+             for stamp in ("2026-01-01T14:59:59Z", "2026-01-01T15:00:00Z")],
+            [{"utc_time": stamp}
+             for stamp in ("2026-01-01 14:59:59", "2026-01-01 15:00:00")],
+        )
+        self.assertEqual(report["cowrie"]["sessions_today"], 1)
+        self.assertEqual(report["canary"]["events_today"], 1)
+        self.assertEqual(report["cowrie"]["sessions_1h"], 0)
+        self.assertEqual(report["canary"]["events_1h"], 0)
+
     def test_whole_seconds_and_japan_date_rollover(self):
         report = self.build([{"timestamp": "2026-01-01T15:02:00Z",
                               "eventid": "cowrie.session.connect"}],
