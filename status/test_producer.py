@@ -49,6 +49,18 @@ class StatusReaderTests(unittest.TestCase):
         self.assertEqual(report["cowrie"]["sessions_1h"], 0)
         self.assertEqual(report["canary"]["events_1h"], 0)
 
+    def test_rolling_hour_includes_exactly_sixty_minutes_ago(self):
+        report = self.build(
+            [{"timestamp": stamp, "eventid": "cowrie.session.connect"}
+             for stamp in ("2026-01-01T23:29:59Z", "2026-01-01T23:30:00Z")],
+            [{"utc_time": stamp}
+             for stamp in ("2026-01-01 23:29:59", "2026-01-01 23:30:00")],
+        )
+        self.assertEqual(report["cowrie"]["sessions_1h"], 1)
+        self.assertEqual(report["canary"]["events_1h"], 1)
+        self.assertEqual(report["cowrie"]["sessions_today"], 2)
+        self.assertEqual(report["canary"]["events_today"], 2)
+
     def test_whole_seconds_and_japan_date_rollover(self):
         report = self.build([{"timestamp": "2026-01-01T15:02:00Z",
                               "eventid": "cowrie.session.connect"}],
