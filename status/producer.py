@@ -249,7 +249,9 @@ def main():
     now_epoch = now.timestamp()
     stale = [ip for ip, _ in merged.most_common(60)
              if ip and (not isinstance(cache.get(ip), dict)
-                        or now_epoch - cache[ip].get("ts", 0) > 30 * 86400)]
+                        or not isinstance(cache[ip].get("ts"), (int, float))
+                        or isinstance(cache[ip].get("ts"), bool)
+                        or now_epoch - cache[ip]["ts"] > 30 * 86400)]
     if stale:
         fresh = geo_lookup(stale[:GEO_MAX_LOOKUPS_PER_RUN])
         for ip, geo in fresh.items():

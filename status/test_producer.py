@@ -108,6 +108,33 @@ class StatusReaderTests(unittest.TestCase):
             with patch.object(producer, "GEO_CACHE_PATH", str(cache_path)):
                 self.assertEqual(producer.load_geo_cache(), {})
 
+    def test_non_numeric_geo_cache_ts_triggers_refresh_without_crashing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "cowrie").write_text(json.dumps({
+                "timestamp": "2026-01-02T00:14:00Z",
+                "eventid": "cowrie.session.connect",
+                "session": "s1",
+                "src_ip": "198.51.100.10",
+            }) + "\n")
+            (root / "canary").write_text("")
+            now = datetime.datetime(2026, 1, 2, 9, 30, tzinfo=producer.JST)
+            seen = []
+
+            def fake_lookup(ips):
+                seen.extend(ips)
+                return {"198.51.100.10": {"country": "JP", "country_name": "Japan", "city": "Tokyo", "lat": 35.6, "lon": 139.7}}
+
+            with patch.multiple(
+                producer, COWRIE_LOG=root / "cowrie", CANARY_LOG=root / "canary",
+                OUT_DIR=folder, GEO_CACHE_PATH=str(root / "geo_cache.json"),
+                now_jst=lambda: now,
+                load_geo_cache=lambda: {"198.51.100.10": {"country": "JP", "ts": "bad"}},
+                geo_lookup=fake_lookup,
+            ):
+                self.assertEqual(producer.main(), 0)
+            self.assertEqual(seen, ["198.51.100.10"])
+
 
 if __name__ == "__main__":
     unittest.main()
