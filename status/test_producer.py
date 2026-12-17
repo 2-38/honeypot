@@ -10,15 +10,16 @@ import producer
 
 
 class StatusReaderTests(unittest.TestCase):
-    def build(self, cowrie, canary):
+    def build(self, cowrie, canary, geo_cache=None):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for name, rows in (("cowrie", cowrie), ("canary", canary)):
                 (root / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
             now = datetime.datetime(2026, 1, 2, 9, 30, tzinfo=producer.JST)
+            cache = {} if geo_cache is None else geo_cache
             with patch.multiple(
                 producer, COWRIE_LOG=root / "cowrie", CANARY_LOG=root / "canary",
-                OUT_DIR=folder, now_jst=lambda: now, load_geo_cache=lambda: {},
+                OUT_DIR=folder, now_jst=lambda: now, load_geo_cache=lambda: dict(cache),
             ), patch.object(producer, "geo_lookup", side_effect=AssertionError("unexpected lookup")):
                 self.assertEqual(producer.main(), 0)
             return json.loads((root / "status.json").read_text())
@@ -68,6 +69,44 @@ class StatusReaderTests(unittest.TestCase):
         self.assertEqual(report["cowrie"]["sessions_today"], 1)
         self.assertEqual(report["cowrie"]["sessions_1h"], 0)
         self.assertEqual(report["canary"]["events_1h"], 1)
+
+    def test_malformed_nested_fields_do_not_crash_status_generation(self):
+        now_ts = datetime.datetime(2026, 1, 2, 9, 30, tzinfo=producer.JST).timestamp()
+        report = self.build(
+            [
+                {"timestamp": "2026-01-02T00:10:00Z", "eventid": "cowrie.session.connect",
+                 "session": ["bad"], "src_ip": {"nested": "bad"}},
+                {"timestamp": "2026-01-02T00:11:00Z", "eventid": "cowrie.command.input",
+                 "src_ip": ["bad"], "input": 12345},
+                {"timestamp": "2026-01-02T00:12:00Z", "eventid": "cowrie.session.file_download",
+                 "src_ip": "198.51.100.10", "url": 999},
+                {"timestamp": "2026-01-02T00:13:00Z", "eventid": "cowrie.session.file_upload",
+                 "src_ip": "198.51.100.10", "filename": ["bad.bin"]},
+                {"timestamp": "2026-01-02T00:14:00Z", "eventid": "cowrie.session.connect",
+                 "session": "s1", "src_ip": "198.51.100.10"},
+            ],
+            [
+                {"utc_time": "2026-01-02 00:10:00", "dst_port": 80,
+                 "src_host": {"bad": 1}, "logdata": "unexpected-string"},
+                {"utc_time": "2026-01-02 00:11:00", "dst_port": 21,
+                 "src_host": "203.0.113.5", "logdata": ["not-a-dict"]},
+            ],
+            geo_cache={
+                "198.51.100.10": {"country": "JP", "ts": now_ts},
+                "203.0.113.5": {"country": "US", "ts": now_ts},
+            },
+        )
+        self.assertEqual(report["cowrie"]["sessions_today"], 2)
+        self.assertEqual(report["canary"]["events_today"], 2)
+        self.assertEqual(report["cowrie"]["top_ips"], [["198.51.100.10", 1]])
+        self.assertEqual(report["canary"]["top_ips"], [["203.0.113.5", 1]])
+
+    def test_non_object_geo_cache_falls_back_to_empty_dict(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache_path = Path(folder) / "geo_cache.json"
+            cache_path.write_text('["not", "a", "dict"]')
+            with patch.object(producer, "GEO_CACHE_PATH", str(cache_path)):
+                self.assertEqual(producer.load_geo_cache(), {})
 
 
 if __name__ == "__main__":

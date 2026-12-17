@@ -24,10 +24,19 @@ TARGET = {"name": "石狩", "lat": 43.17, "lon": 141.31}
 GEO_MAX_LOOKUPS_PER_RUN = 40
 
 
+def _text(value):
+    return value if isinstance(value, str) else ""
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
 def load_geo_cache():
     try:
         with open(GEO_CACHE_PATH) as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -140,16 +149,18 @@ def main():
         ts = parse_ts_cowrie(e)
         if ts is None:
             continue
-        ev = e.get("eventid", "")
-        sid = e.get("session")
+        ev = _text(e.get("eventid"))
+        sid = _text(e.get("session"))
+        src_ip = _text(e.get("src_ip"))
         if ev == "cowrie.session.connect":
             if sid:
-                session_ip[sid] = e.get("src_ip", "")
-            if e.get("src_ip"):
-                ip_last[e["src_ip"]] = max(ts, ip_last.get(e["src_ip"], ts))
+                session_ip[sid] = src_ip
+            if src_ip:
+                ip_last[src_ip] = max(ts, ip_last.get(src_ip, ts))
             if ts.strftime("%Y-%m-%d") == today:
                 c_sessions_today += 1
-                c_ips[e.get("src_ip", "")] += 1
+                if src_ip:
+                    c_ips[src_ip] += 1
             if ts >= hour_ago:
                 c_sessions_1h += 1
                 idx = int((now - ts).total_seconds() // 60)
@@ -161,27 +172,27 @@ def main():
             if sid:
                 closed_sessions.add(sid)
         elif ev == "cowrie.login.success":
+            cred = f"{_text(e.get('username'))}/{_text(e.get('password'))}"
             if ts.strftime("%Y-%m-%d") == today:
                 c_logins_today += 1
-                c_creds[f"{e.get('username', '')}/{e.get('password', '')}"] += 1
-            feed.append((ts, "cowrie", e.get("src_ip", ""), "SSH/TELNET ログイン成功",
-                         f"{e.get('username', '')}/{e.get('password', '')}"))
+                c_creds[cred] += 1
+            feed.append((ts, "cowrie", src_ip, "SSH/TELNET ログイン成功", cred))
         elif ev == "cowrie.command.input":
+            raw_input = _text(e.get("input"))
             if ts.strftime("%Y-%m-%d") == today:
-                cmd = (e.get("input") or "").strip()
+                cmd = raw_input.strip()
                 if cmd:
                     c_cmds[cmd.split()[0]] += 1
-            feed.append((ts, "cowrie", e.get("src_ip", ""), "コマンド実行",
-                         (e.get("input") or "")[:60]))
+            feed.append((ts, "cowrie", src_ip, "コマンド実行", raw_input[:60]))
         elif ev == "cowrie.session.file_download":
+            url = _text(e.get("url"))
             if ts.strftime("%Y-%m-%d") == today:
-                c_downloads.append({"ts": ts.isoformat(), "src": e.get("src_ip", ""),
-                                      "url": (e.get("url") or "")[:120]})
-            feed.append((ts, "cowrie", e.get("src_ip", ""), "⚠ ダウンロード",
-                         (e.get("url") or "")[:60]))
+                c_downloads.append({"ts": ts.isoformat(), "src": src_ip,
+                                      "url": url[:120]})
+            feed.append((ts, "cowrie", src_ip, "⚠ ダウンロード", url[:60]))
         elif ev == "cowrie.session.file_upload":
-            feed.append((ts, "cowrie", e.get("src_ip", ""), "⚠ アップロード",
-                         (e.get("filename") or "")[:60]))
+            feed.append((ts, "cowrie", src_ip, "⚠ アップロード",
+                         _text(e.get("filename"))[:60]))
     active = [
         {"src": session_ip.get(sid, ""), "since": ts.isoformat()}
         for sid, ts in open_sessions.items()
@@ -210,18 +221,18 @@ def main():
         if ts is None:
             continue
         port = str(e.get("dst_port"))
+        src_host = _text(e.get("src_host"))
+        data = _mapping(e.get("logdata"))
         if ts.strftime("%Y-%m-%d") == today:
             k_events_today += 1
             k_ports[port] += 1
-            if e.get("src_host"):
-                k_ips[e["src_host"]] += 1
-                ip_last[e["src_host"]] = max(ts, ip_last.get(e["src_host"], ts))
-            data = e.get("logdata") or {}
+            if src_host:
+                k_ips[src_host] += 1
+                ip_last[src_host] = max(ts, ip_last.get(src_host, ts))
             if data.get("USERNAME"):
                 k_creds[f"{data.get('USERNAME')}/{data.get('PASSWORD', '')}"] += 1
         if ts >= hour_ago:
             k_events_1h += 1
-        data = e.get("logdata") or {}
         detail = ""
         if data.get("USERNAME"):
             detail = f"{data.get('USERNAME')}/{data.get('PASSWORD', '')}"
@@ -229,7 +240,7 @@ def main():
             detail = f"CMD {data.get('CMD')}"
         elif data.get("PATH"):
             detail = str(data.get("PATH"))[:60]
-        feed.append((ts, "canary", e.get("src_host", ""),
+        feed.append((ts, "canary", src_host,
                      f"{port_names.get(port, port)} ポート{port}", detail))
 
     # ---- Geolocation (cached; bounded lookups per run) ----------
@@ -237,7 +248,8 @@ def main():
     merged = c_ips + k_ips
     now_epoch = now.timestamp()
     stale = [ip for ip, _ in merged.most_common(60)
-             if ip and (ip not in cache or now_epoch - cache[ip].get("ts", 0) > 30 * 86400)]
+             if ip and (not isinstance(cache.get(ip), dict)
+                        or now_epoch - cache[ip].get("ts", 0) > 30 * 86400)]
     if stale:
         fresh = geo_lookup(stale[:GEO_MAX_LOOKUPS_PER_RUN])
         for ip, geo in fresh.items():
@@ -247,7 +259,7 @@ def main():
 
     def geo_of(ip):
         g = cache.get(ip)
-        if not g:
+        if not isinstance(g, dict) or not g:
             return None
         return {"country": g.get("country", ""), "country_name": g.get("country_name", ""),
                 "city": g.get("city", ""), "lat": g.get("lat"), "lon": g.get("lon")}
