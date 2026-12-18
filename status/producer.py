@@ -88,7 +88,9 @@ def tail_lines(path, max_bytes=TAIL_BYTES):
         size = os.path.getsize(path)
         with open(path, "rb") as f:
             if size > max_bytes:
-                f.seek(size - max_bytes)
+                # Read the preceding byte so readline consumes just the newline
+                # when the retained window already begins on a record boundary.
+                f.seek(size - max_bytes - 1)
                 f.readline()
             data = f.read().decode("utf-8", errors="replace")
         return data.splitlines()

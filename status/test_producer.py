@@ -10,6 +10,13 @@ import producer
 
 
 class StatusReaderTests(unittest.TestCase):
+    def test_tail_preserves_a_complete_first_line_at_the_byte_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "events"
+            path.write_bytes(b"old\none\ntwo\n")
+            self.assertEqual(producer.tail_lines(path, 8), ["one", "two"])
+            self.assertEqual(producer.tail_lines(path, 7), ["two"])
+
     def build(self, cowrie, canary, geo_cache=None):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
