@@ -10,6 +10,15 @@ import producer
 
 
 class StatusReaderTests(unittest.TestCase):
+    def test_unrepresentable_jst_date_does_not_stop_either_report(self):
+        report = self.build(
+            [{"timestamp": "9999-12-31T23:59:59Z"},
+             {"timestamp": "2026-01-02T00:11:00Z", "eventid": "cowrie.session.connect"}],
+            [{"utc_time": "9999-12-31 23:59:59"}, {"utc_time": "2026-01-02 00:11:00"}],
+        )
+        self.assertEqual(report["cowrie"]["sessions_today"], 1)
+        self.assertEqual(report["canary"]["events_today"], 1)
+
     def test_tail_preserves_a_complete_first_line_at_the_byte_limit(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "events"

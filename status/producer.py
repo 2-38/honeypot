@@ -106,7 +106,7 @@ def parse_ts_cowrie(e):
         fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in value else "%Y-%m-%dT%H:%M:%SZ"
         dt = datetime.datetime.strptime(value, fmt)
         return dt.replace(tzinfo=datetime.timezone.utc).astimezone(JST)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, OverflowError):
         return None
 
 
@@ -118,7 +118,7 @@ def parse_ts_canary(e):
         fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in value else "%Y-%m-%d %H:%M:%S"
         dt = datetime.datetime.strptime(value, fmt)
         return dt.replace(tzinfo=datetime.timezone.utc).astimezone(JST)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, OverflowError):
         return None
 
 
