@@ -67,15 +67,21 @@ def geo_lookup(ips):
                 rows = json.loads(r.read())
         except Exception:
             continue
+        if not isinstance(rows, list):
+            continue
         for row in rows:
-            if row.get("status") == "success":
-                out[row["query"]] = {
-                    "country": row.get("countryCode", ""),
-                    "country_name": row.get("country", ""),
-                    "city": row.get("city", ""),
-                    "lat": row.get("lat"),
-                    "lon": row.get("lon"),
-                }
+            if not isinstance(row, dict) or row.get("status") != "success":
+                continue
+            query = row.get("query")
+            if not isinstance(query, str) or not query:
+                continue
+            out[query] = {
+                "country": _text(row.get("countryCode")),
+                "country_name": _text(row.get("country")),
+                "city": _text(row.get("city")),
+                "lat": row.get("lat"),
+                "lon": row.get("lon"),
+            }
     return out
 
 
