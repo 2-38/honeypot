@@ -151,6 +151,58 @@ class StatusReaderTests(unittest.TestCase):
                 self.assertEqual(producer.main(), 0)
             self.assertEqual(seen, ["198.51.100.10"])
 
+    def test_geo_lookup_ignores_non_list_and_malformed_batch_rows(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._raw
+
+        for bad_payload in ({"status": "fail", "message": "rate limited"}, None, "oops"):
+            with patch.object(
+                producer.urllib.request, "urlopen", return_value=FakeResponse(bad_payload)
+            ):
+                self.assertEqual(producer.geo_lookup(["198.51.100.10"]), {})
+
+        mixed_payload = [
+            None,
+            "not-a-dict",
+            {"status": "success"},
+            {"status": "success", "query": ["unhashable"]},
+            {"status": "success", "query": ""},
+            {
+                "status": "success",
+                "query": "198.51.100.10",
+                "countryCode": "JP",
+                "country": "Japan",
+                "city": "Tokyo",
+                "lat": 35.68,
+                "lon": 139.76,
+            },
+        ]
+        with patch.object(
+            producer.urllib.request, "urlopen", return_value=FakeResponse(mixed_payload)
+        ):
+            self.assertEqual(
+                producer.geo_lookup(["198.51.100.10"]),
+                {
+                    "198.51.100.10": {
+                        "country": "JP",
+                        "country_name": "Japan",
+                        "city": "Tokyo",
+                        "lat": 35.68,
+                        "lon": 139.76,
+                    }
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
