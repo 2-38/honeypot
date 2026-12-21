@@ -14,14 +14,27 @@ import sys
 JST = datetime.timezone(datetime.timedelta(hours=9))
 
 
-def main() -> int:
-    path = sys.argv[1] if len(sys.argv) > 1 else "/var/log/opencanary/opencanary.log"
-    if len(sys.argv) > 2:
-        target = sys.argv[2]
-    else:
-        target = (datetime.datetime.now(JST) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
 
-    src = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
+
+def _mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _parse_jst_day(event):
+    raw = event.get("utc_time")
+    if not isinstance(raw, str):
+        return None
+    fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in raw else "%Y-%m-%d %H:%M:%S"
+    try:
+        utc = datetime.datetime.strptime(raw, fmt)
+        return utc.replace(tzinfo=datetime.timezone.utc).astimezone(JST).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError):
+        return None
+
+
+def summarize_stream(src, target: str) -> dict:
     events = 0
     by_port = collections.Counter()
     ips = collections.Counter()
@@ -36,19 +49,16 @@ def main() -> int:
             e = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if e.get("logtype") == 1001:
+        if not isinstance(e, dict) or e.get("logtype") == 1001:
             continue
-        try:
-            utc = datetime.datetime.strptime(e["utc_time"], "%Y-%m-%d %H:%M:%S.%f")
-        except (KeyError, ValueError):
-            continue
-        if utc.replace(tzinfo=datetime.timezone.utc).astimezone(JST).strftime("%Y-%m-%d") != target:
+        if _parse_jst_day(e) != target:
             continue
         events += 1
         by_port[str(e.get("dst_port"))] += 1
-        if e.get("src_host"):
-            ips[e["src_host"]] += 1
-        data = e.get("logdata") or {}
+        src_host = _text(e.get("src_host"))
+        if src_host:
+            ips[src_host] += 1
+        data = _mapping(e.get("logdata"))
         if data.get("USERNAME"):
             creds[f"{data.get('USERNAME')}/{data.get('PASSWORD', '')}"] += 1
         if data.get("CMD"):
@@ -56,7 +66,7 @@ def main() -> int:
         if data.get("PATH"):
             http_paths[str(data["PATH"])] += 1
 
-    print(json.dumps({
+    return {
         "date": target,
         "events": events,
         "unique_ips": len(ips),
@@ -65,7 +75,24 @@ def main() -> int:
         "top_credentials": creds.most_common(5),
         "top_redis_cmds": redis_cmds.most_common(5),
         "top_http_paths": http_paths.most_common(5),
-    }, indent=1))
+    }
+
+
+def main() -> int:
+    path = sys.argv[1] if len(sys.argv) > 1 else "/var/log/opencanary/opencanary.log"
+    if len(sys.argv) > 2:
+        target = sys.argv[2]
+    else:
+        target = (datetime.datetime.now(JST) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    src = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
+    try:
+        summary = summarize_stream(src, target)
+    finally:
+        if src is not sys.stdin:
+            src.close()
+
+    print(json.dumps(summary, indent=1))
     return 0
 
 
