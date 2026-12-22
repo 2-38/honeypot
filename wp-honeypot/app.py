@@ -1689,25 +1689,47 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def build_https_server(address, cert, key, handler_cls=Handler):
+    """Build the TLS listener without running handshakes on the accept thread."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    https = Server(address, handler_cls)
+    try:
+        # Defer TLS handshakes into worker threads where Handler.timeout applies
+        # so a single stalled TCP connection cannot freeze the HTTPS accept loop.
+        https.socket = context.wrap_socket(
+            https.socket, server_side=True, do_handshake_on_connect=False
+        )
+    except Exception:
+        https.server_close()
+        raise
+    return https
+
+
 def main():
     log_path = os.environ.get('WP_LOG', '/data/wp.jsonl')
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
     http = Server(('0.0.0.0', int(os.environ.get('WP_PORT', '8080'))), Handler)
     cert, key = os.environ.get('WP_CERT', '/certs/cert.pem'), os.environ.get('WP_KEY', '/certs/key.pem')
-    if os.path.isfile(cert) and os.path.isfile(key):
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        https = Server(('0.0.0.0', int(os.environ.get('WP_TLS_PORT', '8443'))), Handler)
-        https.socket = context.wrap_socket(https.socket, server_side=True)
-        threading.Thread(target=https.serve_forever, daemon=True).start()
-    else:
-        print('HTTPS listener skipped: certificate or key file missing', file=sys.stderr, flush=True)
+    https = None
+    https_thread = None
     try:
+        if os.path.isfile(cert) and os.path.isfile(key):
+            https = build_https_server(('0.0.0.0', int(os.environ.get('WP_TLS_PORT', '8443'))), cert, key)
+            https_thread = threading.Thread(target=https.serve_forever, daemon=True)
+            https_thread.start()
+        else:
+            print('HTTPS listener skipped: certificate or key file missing', file=sys.stderr, flush=True)
         http.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         http.server_close()
+        if https is not None:
+            if https_thread is not None and https_thread.is_alive():
+                https.shutdown()
+                https_thread.join(timeout=2)
+            https.server_close()
 
 
 if __name__ == '__main__':
