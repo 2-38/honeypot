@@ -1680,8 +1680,54 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+# Bounded per-listener worker caps keep HTTP + HTTPS well below docker-compose pids_limit (100).
+DEFAULT_MAX_WORKERS = 32
+HTTPS_MAX_WORKERS = 32
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True,
+                 max_workers=DEFAULT_MAX_WORKERS):
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError('max_workers must be a positive int')
+        self.max_workers = max_workers
+        self._worker_lock = threading.Lock()
+        self._active_workers = 0
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    @property
+    def active_workers(self):
+        with self._worker_lock:
+            return self._active_workers
+
+    def _release_worker_slot(self):
+        with self._worker_lock:
+            if self._active_workers > 0:
+                self._active_workers -= 1
+
+    def process_request(self, request, client_address):
+        with self._worker_lock:
+            if self._active_workers >= self.max_workers:
+                acquired = False
+            else:
+                self._active_workers += 1
+                acquired = True
+        if not acquired:
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release_worker_slot()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release_worker_slot()
 
     def handle_error(self, request, client_address):
         # Disconnects and socket timeouts are expected on an internet decoy.
@@ -1689,11 +1735,11 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def build_https_server(address, cert, key, handler_cls=Handler):
+def build_https_server(address, cert, key, handler_cls=Handler, max_workers=HTTPS_MAX_WORKERS):
     """Build the TLS listener without running handshakes on the accept thread."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
-    https = Server(address, handler_cls)
+    https = Server(address, handler_cls, max_workers=max_workers)
     try:
         # Defer TLS handshakes into worker threads where Handler.timeout applies
         # so a single stalled TCP connection cannot freeze the HTTPS accept loop.
