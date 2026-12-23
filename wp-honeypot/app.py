@@ -7,10 +7,13 @@ import io
 import json
 import os
 import re
+import selectors
+import socket
 import ssl
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1628,10 +1631,140 @@ def response(method, path, event, query=''):
     return status, mime, headers, content if isinstance(content, bytes) else content.encode('utf-8')
 
 
+def write_log_record(record):
+    with LOG_LOCK:
+        with open(os.environ.get('WP_LOG', '/data/wp.jsonl'), 'a', encoding='utf-8') as log:
+            log.write(json.dumps(record, ensure_ascii=True) + '\n')
+            log.flush()
+
+
+def _step_timeout(deadline, io_timeout):
+    if deadline is None:
+        return io_timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('request deadline exceeded')
+    if io_timeout is None:
+        return remaining
+    return min(io_timeout, remaining)
+
+
+def _wait_socket(sock, event, timeout):
+    if sock.fileno() < 0:
+        raise OSError('socket closed')
+    if timeout is not None and timeout <= 0:
+        return False
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, event)
+        return bool(selector.select(timeout))
+
+
+def _complete_tls_handshake(sock, deadline, io_timeout):
+    while True:
+        timeout = _step_timeout(deadline, io_timeout)
+        try:
+            sock.do_handshake()
+            return
+        except ssl.SSLWantReadError:
+            wait_event = selectors.EVENT_READ
+        except ssl.SSLWantWriteError:
+            wait_event = selectors.EVENT_WRITE
+        if not _wait_socket(sock, wait_event, timeout):
+            raise TimeoutError('TLS handshake timed out')
+
+
+class _DeadlineSocketReader(io.RawIOBase):
+    """Non-blocking socket reader enforcing a total per-request deadline."""
+
+    def __init__(self, sock, deadline, io_timeout):
+        self._sock = sock
+        self._deadline = deadline
+        self._io_timeout = io_timeout
+
+    def readable(self):
+        return True
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def readinto(self, b):
+        while True:
+            timeout = _step_timeout(self._deadline, self._io_timeout)
+            try:
+                return self._sock.recv_into(b)
+            except ssl.SSLZeroReturnError:
+                return 0
+            except ssl.SSLWantReadError:
+                wait_event = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                wait_event = selectors.EVENT_WRITE
+            except BlockingIOError:
+                wait_event = selectors.EVENT_READ
+            if not _wait_socket(self._sock, wait_event, timeout):
+                raise TimeoutError('request read timed out')
+
+
+class _DeadlineSocketWriter(io.BufferedIOBase):
+    """Unbuffered non-blocking socket writer enforcing the same deadline."""
+
+    def __init__(self, sock, deadline, io_timeout):
+        self._sock = sock
+        self._deadline = deadline
+        self._io_timeout = io_timeout
+
+    def writable(self):
+        return True
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def write(self, b):
+        with memoryview(b) as view, view.cast('B') as byte_view:
+            total = len(byte_view)
+            sent = 0
+            while sent < total:
+                timeout = _step_timeout(self._deadline, self._io_timeout)
+                try:
+                    n = self._sock.send(byte_view[sent:])
+                except ssl.SSLWantWriteError:
+                    wait_event = selectors.EVENT_WRITE
+                except ssl.SSLWantReadError:
+                    wait_event = selectors.EVENT_READ
+                except BlockingIOError:
+                    wait_event = selectors.EVENT_WRITE
+                else:
+                    if n == 0:
+                        raise ConnectionError('socket connection broken')
+                    sent += n
+                    continue
+                if not _wait_socket(self._sock, wait_event, timeout):
+                    raise TimeoutError('response write timed out')
+            return total
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Apache/2.4.52 (Ubuntu)'
     sys_version = ''
     timeout = 10
+    request_timeout = None
+
+    def setup(self):
+        self.connection = self.request
+        if self.disable_nagle_algorithm:
+            self.connection.setsockopt(socket.IPPROTO_TCP,
+                                       socket.TCP_NODELAY, True)
+        total_timeout = self.timeout if self.request_timeout is None else self.request_timeout
+        self._deadline = None if total_timeout is None else time.monotonic() + total_timeout
+        self.connection.setblocking(False)
+        if isinstance(self.connection, ssl.SSLSocket):
+            _complete_tls_handshake(self.connection, self._deadline, self.timeout)
+        raw_reader = _DeadlineSocketReader(self.connection, self._deadline, self.timeout)
+        if self.rbufsize == 0:
+            self.rfile = raw_reader
+        else:
+            bufsize = io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize
+            self.rfile = io.BufferedReader(raw_reader, bufsize)
+        self.wfile = _DeadlineSocketWriter(self.connection, self._deadline, self.timeout)
 
     def version_string(self):
         return self.server_version
@@ -1644,28 +1777,46 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_request
         raise AttributeError(name)
 
+    def _read_body(self, limit):
+        chunks = []
+        remaining = limit
+        timed_out = False
+        read_chunk = getattr(self.rfile, 'read1', self.rfile.read)
+        while remaining > 0:
+            try:
+                chunk = read_chunk(remaining)
+            except TimeoutError:
+                timed_out = True
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks), timed_out
+
     def handle_request(self):
-        body = b''
         try:
             length = max(0, int(self.headers.get('Content-Length', '0')))
         except ValueError:
             length = 0
-        try:
-            body = self.rfile.read(min(length, 65536))
-        except (OSError, TimeoutError):
-            pass
+        body, body_timed_out = self._read_body(min(length, 65536))
         decoded = body.decode('utf-8', errors='replace')
         path, _, query = self.path.partition('?')
         event = classify(self.command, path, query, self.headers, decoded)
-        status, mime, headers, payload = response(self.command, path, event, query)
+        if body_timed_out:
+            self.close_connection = True
+            status = 408
+        else:
+            status, mime, headers, payload = response(self.command, path, event, query)
         record = {'ts': dt.datetime.now().astimezone().isoformat(),
                   'src_ip': self.client_address[0], 'method': self.command,
                   'path': path, 'query': query, 'user_agent': self.headers.get('User-Agent', ''),
                   **event, 'status': status, 'body': decoded[:BODY_LOG_LIMIT]}
-        with LOG_LOCK:
-            with open(os.environ.get('WP_LOG', '/data/wp.jsonl'), 'a', encoding='utf-8') as log:
-                log.write(json.dumps(record, ensure_ascii=True) + '\n')
-                log.flush()
+        write_log_record(record)
+        if body_timed_out:
+            return
         try:
             self.send_response(status)
             self.send_header('X-Powered-By', 'PHP/8.1.2')
@@ -1677,24 +1828,35 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != 'HEAD':
                 self.wfile.write(payload)
         except (OSError, TimeoutError):
-            pass
+            self.close_connection = True
 
 
 # Bounded per-listener worker caps keep HTTP + HTTPS well below docker-compose pids_limit (100).
 DEFAULT_MAX_WORKERS = 32
 HTTPS_MAX_WORKERS = 32
+OVERFLOW_LOG_LIMIT_PER_SEC = 20
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True,
-                 max_workers=DEFAULT_MAX_WORKERS):
+                 max_workers=DEFAULT_MAX_WORKERS, listener_name='http',
+                 overflow_log_limit_per_sec=OVERFLOW_LOG_LIMIT_PER_SEC):
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
             raise ValueError('max_workers must be a positive int')
+        if (isinstance(overflow_log_limit_per_sec, bool)
+                or not isinstance(overflow_log_limit_per_sec, int)
+                or overflow_log_limit_per_sec < 1):
+            raise ValueError('overflow_log_limit_per_sec must be a positive int')
         self.max_workers = max_workers
+        self.listener_name = listener_name
+        self.overflow_log_limit_per_sec = overflow_log_limit_per_sec
         self._worker_lock = threading.Lock()
         self._active_workers = 0
+        self._overflow_window_start = None
+        self._overflow_window_logged = 0
+        self._overflow_suppressed = 0
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     @property
@@ -1702,10 +1864,48 @@ class Server(ThreadingHTTPServer):
         with self._worker_lock:
             return self._active_workers
 
+    @property
+    def suppressed_overflow_logs(self):
+        with self._worker_lock:
+            return self._overflow_suppressed
+
     def _release_worker_slot(self):
         with self._worker_lock:
             if self._active_workers > 0:
                 self._active_workers -= 1
+
+    def _log_capacity_rejected(self, client_address):
+        now = time.monotonic()
+        with self._worker_lock:
+            if self._overflow_window_start is None or now - self._overflow_window_start >= 1.0:
+                self._overflow_window_start = now
+                self._overflow_window_logged = 0
+            if self._overflow_window_logged >= self.overflow_log_limit_per_sec:
+                self._overflow_suppressed += 1
+                return
+            self._overflow_window_logged += 1
+            suppressed = self._overflow_suppressed
+            self._overflow_suppressed = 0
+        record = {
+            'ts': dt.datetime.now().astimezone().isoformat(),
+            'src_ip': client_address[0] if client_address else '',
+            'method': '',
+            'path': '',
+            'query': '',
+            'user_agent': '',
+            'event': 'capacity_rejected',
+            'listener': self.listener_name,
+            'reason': 'max_workers',
+            'status': 503,
+            'body': '',
+        }
+        if suppressed:
+            record['suppressed'] = suppressed
+        try:
+            write_log_record(record)
+        except OSError:
+            with self._worker_lock:
+                self._overflow_suppressed += suppressed + 1
 
     def process_request(self, request, client_address):
         with self._worker_lock:
@@ -1715,7 +1915,10 @@ class Server(ThreadingHTTPServer):
                 self._active_workers += 1
                 acquired = True
         if not acquired:
-            self.shutdown_request(request)
+            try:
+                self._log_capacity_rejected(client_address)
+            finally:
+                self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
@@ -1735,11 +1938,18 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def build_https_server(address, cert, key, handler_cls=Handler, max_workers=HTTPS_MAX_WORKERS):
+def build_https_server(address, cert, key, handler_cls=Handler, max_workers=HTTPS_MAX_WORKERS,
+                       overflow_log_limit_per_sec=OVERFLOW_LOG_LIMIT_PER_SEC):
     """Build the TLS listener without running handshakes on the accept thread."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
-    https = Server(address, handler_cls, max_workers=max_workers)
+    https = Server(
+        address,
+        handler_cls,
+        max_workers=max_workers,
+        listener_name='https',
+        overflow_log_limit_per_sec=overflow_log_limit_per_sec,
+    )
     try:
         # Defer TLS handshakes into worker threads where Handler.timeout applies
         # so a single stalled TCP connection cannot freeze the HTTPS accept loop.

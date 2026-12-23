@@ -30,7 +30,8 @@ def main():
                 total += 1
                 events[event] += 1
                 ips[ip] += 1
-                paths[path] += 1
+                if path:
+                    paths[path] += 1
                 if event == 'wp_login':
                     credentials[(item.get('username', ''), item.get('password', ''))] += 1
                 elif event == 'xmlrpc':
